@@ -1,0 +1,96 @@
+name: Clean clip watermarks
+
+# Run manually: Actions > "Clean clip watermarks" > Run workflow.
+# Every clip is downloaded, the promo text is located (set-wide analysis + OCR + glyph mask)
+# and rebuilt from the surrounding pixels. Results:
+#   * Release "clips-cleaned": cleaned-part-N.zip (same folder/file names as on the server)
+#   * Release asset watermark_mask.json (per-clip masks for the app)
+#   * Artifact "clean-previews-N": before/after images
+# Optional: add the secrets MEDIA_SFTP_HOST, MEDIA_SFTP_USER, MEDIA_SFTP_PASS, MEDIA_SFTP_PATH
+# to upload the cleaned clips straight to the media server.
+
+on:
+  workflow_dispatch:
+    inputs:
+      limit:
+        description: 'Clips per part for a test run (0 = all)'
+        default: '0'
+      parts:
+        description: 'Not used (always 12 parallel parts)'
+        default: '12'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Create / reuse release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release view clips-cleaned >/dev/null 2>&1 || gh release create clips-cleaned --title "Cleaned clips" --notes "Clips with the watermark text removed (Shavix clip cleaner)."
+
+  clean:
+    needs: release
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg lftp zip
+          pip install --quiet opencv-python-headless numpy imageio-ffmpeg
+          pip install --quiet rapidocr_onnxruntime || pip install --quiet rapidocr onnxruntime || echo "::warning::OCR not installed"
+      - name: Clean part ${{ matrix.part }}
+        run: python tools/watermark/clip_cleaner.py --out cleaned --shard ${{ matrix.part }}/12 --jobs 3 --preview --limit ${{ inputs.limit }}
+      - name: Previews
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: clean-previews-${{ matrix.part }}
+          path: |
+            cleaned/previews/*
+            cleaned/*.json
+          if-no-files-found: ignore
+      - name: Zip and publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd cleaned
+          zip -qr ../cleaned-part-${{ matrix.part }}.zip . -x 'previews/*' '*.json'
+          cd ..
+          gh release upload clips-cleaned cleaned-part-${{ matrix.part }}.zip --clobber
+      - name: Upload to media server (optional SFTP)
+        env:
+          HOST: ${{ secrets.MEDIA_SFTP_HOST }}
+          USER: ${{ secrets.MEDIA_SFTP_USER }}
+          PASS: ${{ secrets.MEDIA_SFTP_PASS }}
+          DEST: ${{ secrets.MEDIA_SFTP_PATH }}
+        if: env.HOST != ''
+        run: lftp -u "$USER","$PASS" "sftp://$HOST" -e "set sftp:auto-confirm yes; mirror -R --exclude-glob previews/ --exclude-glob *.json cleaned ${DEST:-.}; bye"
+
+  mask:
+    needs: clean
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: clean-previews-*
+          path: parts
+      - name: Merge per-clip masks
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python tools/watermark/merge_masks.py parts watermark_mask.json
+          gh release upload clips-cleaned watermark_mask.json --clobber
